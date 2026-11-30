@@ -1,0 +1,17 @@
+%% Copyright (c) 2026 Benoit Chesneau. Licensed under the MIT License.
+%% See the LICENSE file at the project root.
+%%
+{application, openai_wasi_nn, [
+    {description, "wasi:nn backend for erlang_wasm, served by any OpenAI-compatible HTTP endpoint"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [
+        kernel,
+        stdlib,
+        hackney
+    ]},
+    {env, []},
+    {modules, []},
+    {licenses, ["MIT"]},
+    {links, [{"GitHub", "https://github.com/benoitc/openai_wasi_nn"}]}
+]}.
