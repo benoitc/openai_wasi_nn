@@ -2,48 +2,48 @@
 %% See the LICENSE file at the project root.
 %%
 %% @doc
-%% A loopback HTTP/1.1 server that answers canned JSON per path and
-%% records what it received, so a case can assert the exact request
-%% the backend sent. One request per connection; the answer carries
-%% `connection: close`.
+%% A loopback HTTP/1.1 server, plain or over TLS, that answers canned
+%% JSON per path and records what it received, so a case can assert
+%% the exact request the backend sent. One request per connection; the
+%% answer carries `connection: close`.
 %%
 %% Start it in `init_per_testcase` and stop it in `end_per_testcase`:
 %% the listen socket and the ETS table belong to the test case process,
 %% which is alive for the whole case, and a port dies with its owner.
+%%
+%% `start_tls/2` takes the `cert` and `key` of a server certificate, as
+%% DER, for `ssl:listen`; see `public_key:pkix_test_data/1` for a way
+%% to mint them in a test.
 %% @end
 -module(mock_openai).
 
--export([start/1, stop/1, port/1, set_response/3, clear/1, requests/1]).
+-export([start/1, start_tls/2, stop/1, port/1, set_response/3, clear/1, requests/1]).
 
 -export_type([server/0]).
 
 -type response() :: {Status :: pos_integer(), Body :: binary(), DelayMs :: non_neg_integer()}.
 -type request() :: {Method :: binary(), Path :: binary(), Headers :: #{binary() => binary()}, Body :: binary()}.
--type server() :: #{port := inet:port_number()}.
-
--define(TABLE, mock_openai).
+-type server() :: #{
+    port := inet:port_number(),
+    table := atom(),
+    mod := gen_tcp | ssl,
+    lsock := term()
+}.
 
 -spec start(#{binary() => response()}) -> {ok, server()}.
 start(Responses) ->
-    try ets:delete(?TABLE) catch _:_ -> ok end,
-    _ = ets:new(?TABLE, [named_table, public, set]),
-    true = ets:insert(?TABLE, {responses, Responses}),
-    true = ets:insert(?TABLE, {requests, []}),
-    {ok, LSock} = gen_tcp:listen(0, [
-        binary,
-        {packet, raw},
-        {active, false},
-        {ip, {127, 0, 0, 1}},
-        {reuseaddr, true}
-    ]),
-    {ok, Port} = inet:port(LSock),
-    _Acceptor = spawn(fun() -> accept_loop(LSock) end),
-    {ok, #{port => Port, lsock => LSock}}.
+    start(Responses, gen_tcp, [], mock_openai).
+
+-spec start_tls(#{binary() => response()}, [{cert, binary()} | {key, term()}]) ->
+    {ok, server()}.
+start_tls(Responses, TlsOpts) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    start(Responses, ssl, TlsOpts ++ [{verify, verify_none}], mock_openai_tls).
 
 -spec stop(server()) -> ok.
-stop(#{lsock := LSock}) ->
-    gen_tcp:close(LSock),
-    ets:delete(?TABLE),
+stop(#{mod := Mod, lsock := LSock, table := Table}) ->
+    Mod:close(LSock),
+    ets:delete(Table),
     ok.
 
 -spec port(server()) -> inet:port_number().
@@ -51,61 +51,101 @@ port(#{port := Port}) ->
     Port.
 
 -spec set_response(server(), binary(), response()) -> ok.
-set_response(_Server, Path, Response) ->
-    [{responses, Responses}] = ets:lookup(?TABLE, responses),
-    true = ets:insert(?TABLE, {responses, maps:put(Path, Response, Responses)}),
+set_response(#{table := Table}, Path, Response) ->
+    [{responses, Responses}] = ets:lookup(Table, responses),
+    true = ets:insert(Table, {responses, maps:put(Path, Response, Responses)}),
     ok.
 
 -spec clear(server()) -> ok.
-clear(_Server) ->
-    true = ets:insert(?TABLE, {requests, []}),
+clear(#{table := Table}) ->
+    true = ets:insert(Table, {requests, []}),
     ok.
 
 -spec requests(server()) -> [request()].
-requests(_Server) ->
-    [{requests, Reqs}] = ets:lookup(?TABLE, requests),
+requests(#{table := Table}) ->
+    [{requests, Reqs}] = ets:lookup(Table, requests),
     lists:reverse(Reqs).
 
 %% ============================================================================
 %% Internal
 %% ============================================================================
 
-accept_loop(LSock) ->
+start(Responses, Mod, ExtraOpts, Table) ->
+    try ets:delete(Table) catch _:_ -> ok end,
+    _ = ets:new(Table, [named_table, public, set]),
+    true = ets:insert(Table, {responses, Responses}),
+    true = ets:insert(Table, {requests, []}),
+    Base = [
+        binary,
+        {packet, raw},
+        {active, false},
+        {ip, {127, 0, 0, 1}},
+        {reuseaddr, true}
+    ],
+    {ok, LSock} = case Mod of
+        gen_tcp -> gen_tcp:listen(0, Base);
+        ssl -> ssl:listen(0, Base ++ ExtraOpts)
+    end,
+    {ok, Port} = sock_port(Mod, LSock),
+    _Acceptor = spawn(fun() -> accept_loop(LSock, Mod, Table) end),
+    {ok, #{port => Port, table => Table, mod => Mod, lsock => LSock}}.
+
+sock_port(gen_tcp, LSock) ->
+    inet:port(LSock);
+sock_port(ssl, LSock) ->
+    {ok, {_, Port}} = ssl:sockname(LSock),
+    {ok, Port}.
+
+accept_loop(LSock, gen_tcp, Table) ->
     case gen_tcp:accept(LSock) of
         {ok, Sock} ->
-            _ = spawn(fun() -> handle(Sock) end),
-            accept_loop(LSock);
+            _ = spawn(fun() -> handle(Sock, gen_tcp, Table) end),
+            accept_loop(LSock, gen_tcp, Table);
+        {error, closed} ->
+            ok
+    end;
+accept_loop(LSock, ssl, Table) ->
+    case ssl:transport_accept(LSock) of
+        {ok, Sock} ->
+            _ = spawn(fun() -> handshake(Sock, Table) end),
+            accept_loop(LSock, ssl, Table);
         {error, closed} ->
             ok
     end.
 
-handle(Sock) ->
-    case read_request(Sock) of
+handshake(Sock, Table) ->
+    case ssl:handshake(Sock, 10000) of
+        {ok, S} -> handle(S, ssl, Table);
+        {error, _} -> ssl:close(Sock)
+    end.
+
+handle(Sock, Mod, Table) ->
+    case read_request(Sock, Mod) of
         {ok, {_Method, Path, _Headers, _Body} = Req} ->
-            record(Req),
-            case lookup(Path) of
+            record(Table, Req),
+            case lookup(Table, Path) of
                 {Status, RespBody, Delay} ->
                     timer:sleep(Delay),
-                    send_response(Sock, Status, RespBody);
+                    send_response(Sock, Mod, Status, RespBody);
                 not_found ->
-                    send_response(Sock, 404, error_body(<<"no mock response">>))
+                    send_response(Sock, Mod, 404, error_body(<<"no mock response">>))
             end;
         {error, _} ->
             ok
     end,
-    gen_tcp:close(Sock).
+    Mod:close(Sock).
 
-record(Req) ->
-    [{requests, Reqs}] = ets:lookup(?TABLE, requests),
-    true = ets:insert(?TABLE, {requests, [Req | Reqs]}),
+record(Table, Req) ->
+    [{requests, Reqs}] = ets:lookup(Table, requests),
+    true = ets:insert(Table, {requests, [Req | Reqs]}),
     ok.
 
-lookup(Path) ->
-    [{responses, Responses}] = ets:lookup(?TABLE, responses),
+lookup(Table, Path) ->
+    [{responses, Responses}] = ets:lookup(Table, responses),
     maps:get(Path, Responses, not_found).
 
-read_request(Sock) ->
-    case recv_headers(Sock, <<>>) of
+read_request(Sock, Mod) ->
+    case recv_headers(Sock, Mod, <<>>) of
         {ok, Head, Rest} ->
             [ReqLine | HeaderLines] = binary:split(Head, <<"\r\n">>, [global]),
             case binary:split(ReqLine, <<" ">>, [global]) of
@@ -114,7 +154,7 @@ read_request(Sock) ->
                     N = binary_to_integer(
                         maps:get(<<"content-length">>, Headers, <<"0">>)
                     ),
-                    case take_body(Sock, N, Rest) of
+                    case take_body(Sock, Mod, N, Rest) of
                         {ok, Body} -> {ok, {Method, Path, Headers, Body}};
                         {error, _} = E -> E
                     end;
@@ -136,26 +176,26 @@ parse_headers(Lines) ->
 
 %% Returns the head before the blank line and the bytes already read
 %% past it, which may hold part of the body.
-recv_headers(Sock, Acc) ->
+recv_headers(Sock, Mod, Acc) ->
     case binary:match(Acc, <<"\r\n\r\n">>) of
         {Pos, Len} ->
             {ok, binary:part(Acc, 0, Pos), binary:part(Acc, Pos + Len, byte_size(Acc) - Pos - Len)};
         nomatch ->
-            case gen_tcp:recv(Sock, 0, 10000) of
-                {ok, Data} -> recv_headers(Sock, <<Acc/binary, Data/binary>>);
+            case Mod:recv(Sock, 0, 10000) of
+                {ok, Data} -> recv_headers(Sock, Mod, <<Acc/binary, Data/binary>>);
                 {error, _} = E -> E
             end
     end.
 
-take_body(_Sock, N, Acc) when byte_size(Acc) >= N ->
+take_body(_Sock, _Mod, N, Acc) when byte_size(Acc) >= N ->
     {ok, binary:part(Acc, 0, N)};
-take_body(Sock, N, Acc) ->
-    case gen_tcp:recv(Sock, 0, 10000) of
-        {ok, Data} -> take_body(Sock, N, <<Acc/binary, Data/binary>>);
+take_body(Sock, Mod, N, Acc) ->
+    case Mod:recv(Sock, 0, 10000) of
+        {ok, Data} -> take_body(Sock, Mod, N, <<Acc/binary, Data/binary>>);
         {error, _} = E -> E
     end.
 
-send_response(Sock, Status, Body) ->
+send_response(Sock, Mod, Status, Body) ->
     Head = [
         "HTTP/1.1 ",
         integer_to_binary(Status),
@@ -165,7 +205,7 @@ send_response(Sock, Status, Body) ->
         integer_to_binary(byte_size(Body)),
         "\r\nconnection: close\r\n\r\n"
     ],
-    gen_tcp:send(Sock, [Head, Body]).
+    Mod:send(Sock, [Head, Body]).
 
 error_body(Msg) ->
     iolist_to_binary(

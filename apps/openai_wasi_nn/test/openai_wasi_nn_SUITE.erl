@@ -21,6 +21,7 @@
 -module(openai_wasi_nn_SUITE).
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
+-include_lib("public_key/include/public_key.hrl").
 
 -export([
     all/0,
@@ -47,7 +48,9 @@
     a_library_guest_runs_a_model/1,
     a_name_outside_the_grant_is_not_found/1,
     without_the_option_the_import_is_missing/1,
-    nothing_is_left_live_after_a_run/1
+    nothing_is_left_live_after_a_run/1,
+    https_with_a_private_ca_answers/1,
+    https_without_the_ca_fails_closed/1
 ]).
 
 -define(OUTPUT,
@@ -83,7 +86,9 @@ all() ->
         a_library_guest_runs_a_model,
         a_name_outside_the_grant_is_not_found,
         without_the_option_the_import_is_missing,
-        nothing_is_left_live_after_a_run
+        nothing_is_left_live_after_a_run,
+        https_with_a_private_ca_answers,
+        https_without_the_ca_fails_closed
     ].
 
 init_per_suite(Config) ->
@@ -303,6 +308,47 @@ nothing_is_left_live_after_a_run(Config) ->
     ?assertEqual([], wasm_component:host_live()).
 
 %% ============================================================================
+%% HTTPS
+%% ============================================================================
+
+%% A fake TLS endpoint with a certificate minted in the test; the
+%% backend trusts its CA through `ssl_opts` and the reply comes back.
+https_with_a_private_ca_answers(Config) ->
+    {Cert, Key, CAs} = test_certs(),
+    {ok, Mock} = mock_openai:start_tls(
+        #{?CHAT => {200, completion_json(?REPLY), 0}},
+        [{cert, Cert}, {key, Key}]
+    ),
+    Opts = (backend_opts(Config))#{
+        endpoint => https_endpoint(mock_openai:port(Mock)),
+        ssl_opts => [{cacerts, CAs}]
+    },
+    ?assertMatch(
+        {ok, [{<<"output">>, #{type := u8, data := ?REPLY}}]},
+        run_direct(Config, <<"chat">>, ?PROMPT, Opts)
+    ),
+    [{<<"POST">>, ?CHAT, _Headers, _Body}] = mock_openai:requests(Mock),
+    mock_openai:stop(Mock).
+
+%% The same endpoint with the default CA store: the handshake fails and
+%% the guest reads a `runtime_error`, not a hang and not a raise.
+https_without_the_ca_fails_closed(Config) ->
+    {Cert, Key, _CAs} = test_certs(),
+    {ok, Mock} = mock_openai:start_tls(
+        #{?CHAT => {200, completion_json(?REPLY), 0}},
+        [{cert, Cert}, {key, Key}]
+    ),
+    Opts = (backend_opts(Config))#{
+        endpoint => https_endpoint(mock_openai:port(Mock)),
+        ssl_opts => []
+    },
+    ?assertMatch(
+        {error, {runtime_error, _}},
+        run_direct(Config, <<"chat">>, ?PROMPT, Opts)
+    ),
+    mock_openai:stop(Mock).
+
+%% ============================================================================
 %% Helpers
 %% ============================================================================
 
@@ -340,13 +386,39 @@ backend_opts(Config) ->
 endpoint(Port) ->
     <<"http://127.0.0.1:", (integer_to_binary(Port))/binary, "/v1">>.
 
+https_endpoint(Port) ->
+    <<"https://127.0.0.1:", (integer_to_binary(Port))/binary, "/v1">>.
+
 tensor(Data) ->
     {<<"input">>, #{dimensions => [byte_size(Data)], type => u8, data => Data}}.
 
 run_direct(Config, Name, Data) ->
-    {ok, Graph} = openai_wasi_nn:load_by_name(Name, backend_opts(Config)),
+    run_direct(Config, Name, Data, backend_opts(Config)).
+
+run_direct(_Config, Name, Data, Opts) ->
+    {ok, Graph} = openai_wasi_nn:load_by_name(Name, Opts),
     {ok, Context} = openai_wasi_nn:init_execution_context(Graph),
     openai_wasi_nn:compute(Context, [tensor(Data)]).
+
+%% A throwaway CA and a server certificate for 127.0.0.1, minted with
+%% `public_key:pkix_test_data/1`: no openssl binary, no fixture files.
+test_certs() ->
+    San = #'Extension'{
+        extnID = ?'id-ce-subjectAltName',
+        critical = false,
+        extnValue = [
+            {dNSName, "localhost"},
+            {dNSName, "127.0.0.1"},
+            {iPAddress, <<127, 0, 0, 1>>}
+        ]
+    },
+    Key = {rsa, 2048, 65537},
+    [{cert, Cert}, {key, PrivKey}, {cacerts, CAs}] = public_key:pkix_test_data(#{
+        root => [{key, Key}],
+        intermediates => [],
+        peer => [{key, Key}, {extensions, [San]}]
+    }),
+    {Cert, PrivKey, CAs}.
 
 instance(Config) ->
     {ok, I} = wasm_component:instantiate(
